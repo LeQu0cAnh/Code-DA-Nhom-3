@@ -33,6 +33,16 @@ public class BossAgent : Agent
     public Transform bossSpawnArea;
     public Transform playerSpawnArea;
     public float spawnAreaRange = 10f;
+    public float spawnHeightOffset = 0f; // visual offset thêm nếu model pivot nằm dưới chân
+    public Transform visualRoot;
+
+    public bool useVisualRootOffset = false;
+
+    public float agentBaseOffset = 0f;
+
+    [Header("Height Control")]
+    public bool useFixedWorldHeight = false;
+    public float fixedWorldHeight = 0f;
 
     private NavMeshAgent navAgent;
     private int currentTargetIndex;
@@ -41,6 +51,8 @@ public class BossAgent : Agent
     private int episodeIndex = 0;
     private bool hasReceivedDecision = false;
     private BossController bossController;
+
+    private bool visualSetupDone = false;
 
     void Awake()
     {
@@ -61,22 +73,73 @@ public class BossAgent : Agent
         }
     }
 
-    void OnEnable()
+    private void LateUpdate()
     {
+        // Kiểm tra NavMeshAgent có tồn tại và đang bật không
+        if (navAgent == null || !navAgent.enabled)
+            return;
+
+        // Đặt lại baseOffset về 0 trước
+        navAgent.baseOffset = 0f;
+
+        if (useFixedWorldHeight)
+        {
+            // Sử dụng chiều cao cố định
+            NavMeshHit hit;
+            if (NavMesh.SamplePosition(transform.position, out hit, 1f, NavMesh.AllAreas))
+            {
+                navAgent.baseOffset = fixedWorldHeight - hit.position.y;
+            }
+        }
+        else
+        {
+            // Sử dụng offset thủ công
+            navAgent.baseOffset = agentBaseOffset;
+        }
+
+        //// Xử lý offset của visual root nếu cần
+        //if (useVisualRootOffset || spawnHeightOffset >= 3f)
+        //{
+        //    useVisualRootOffset = true;
+        //    EnsureVisualRoot();
+        //}
+    }
+
+    protected override void OnEnable()
+    {
+        // Gọi base.OnEnable để Agent được đăng ký, tạo sensor/actuator; tránh NullReference ở CleanupSensors
+        base.OnEnable();
         Debug.Log("BossAgent: OnEnable() được gọi!");
     }
 
     public override void Initialize()
     {
+        // Quan trọng: gọi base.Initialize() để ML-Agents khởi tạo sensor/actuator manager
+        // nếu không sẽ lỗi NullReference trong Agent.CleanupSensors/Agent.cs
+        base.Initialize();
+            
         Debug.Log("BossAgent: Initialize() được gọi!");
         navAgent = GetComponent<NavMeshAgent>();
         navAgent.speed = moveSpeed;
         navAgent.angularSpeed = 120f;
         navAgent.acceleration = 8f;
-        navAgent.baseOffset = 1f; // đảm bảo boss đứng đúng
-        navAgent.height = 2f;
+        // Giữ nguyên height/baseOffset đã đặt trong Inspector; chỉ đặt mặc định nếu thiếu
+        //if (navAgent.height <= 0.01f)
+        //    navAgent.height = 2f;
+        //if (Mathf.Approximately(navAgent.baseOffset, 0f))
+        //    navAgent.baseOffset = navAgent.height * 0.5f;
         navAgent.updateUpAxis = true;
         navAgent.updateRotation = true;
+
+        if (!useFixedWorldHeight)
+        {
+            navAgent.baseOffset = agentBaseOffset;
+        }
+
+        if (useVisualRootOffset)
+        {
+            EnsureVisualRoot();
+        }
 
         // Rigidbody setup nếu có
         Rigidbody rb = GetComponent<Rigidbody>();
@@ -203,13 +266,16 @@ public class BossAgent : Agent
         NavMeshHit hit;
         if (NavMesh.SamplePosition(spawnPos, out hit, 5f, NavMesh.AllAreas))
         {
-            transform.position = hit.position;
+            Vector3 adjusted = hit.position;
+            navAgent.Warp(adjusted);
         }
         else
         {
             // Nếu không tìm thấy NavMesh, spawn tại vị trí spawn area
             transform.position = bossSpawnPosition;
         }
+
+        EnsureVisualRoot();
 
         // Spawn Players
         Vector3 playerSpawnPosition = Vector3.zero;
@@ -279,14 +345,15 @@ public class BossAgent : Agent
                 sensor.AddObservation(0.0f);
             }
         }
-        
-        // Debug: Log để xác nhận CollectObservations được gọi
-        // Debug.Log("BossAgent: CollectObservations() được gọi - đã thêm observations");
+
+        // Debug: Log để xác nhận CollectObservations được gọi trong training
+        Debug.Log($"BossAgent: CollectObservations() được gọi - episode {episodeIndex}");
     }
 
     public override void OnActionReceived(ActionBuffers actions)
     {
         hasReceivedDecision = true;
+        Debug.Log($"BossAgent: OnActionReceived() - nhận action ở episode {episodeIndex}");
         var discrete = actions.DiscreteActions;
         var continuous = actions.ContinuousActions;
 
@@ -350,6 +417,15 @@ public class BossAgent : Agent
             return;
         }
 
+        if (navAgent.enabled && !navAgent.isOnNavMesh)
+        {
+            NavMeshHit hit;
+            if (NavMesh.SamplePosition(transform.position, out hit, 5f, NavMesh.AllAreas))
+            {
+                navAgent.Warp(hit.position);
+            }
+        }
+
         // Debug: Kiểm tra allPlayers
         if (allPlayers == null || allPlayers.Count == 0)
         {
@@ -400,15 +476,31 @@ public class BossAgent : Agent
             navAgent.SetDestination(targetPlayer.transform.position);
         }
 
-        if (distance <= attackRange && attackTimer <= 0f && hasReceivedDecision)
+        // Khi chơi thực tế (không training), hasReceivedDecision có thể không được set.
+        // Kích hoạt bắt người chơi khi đủ điều kiện khoảng cách và cooldown.
+        if (distance <= attackRange && attackTimer <= 0f)
         {
             AddReward(catchReward);
             attackTimer = attackCooldown;
             TrainingXmlLogger.LogEpisode(this, episodeIndex);
+            // Thông báo cho hệ thống end-game nếu Boss bắt được người chơi
+            NotifyPlayerCaught(targetPlayer);
             EndEpisode();
         }
 
         attackTimer -= Time.fixedDeltaTime;
+    }
+
+    /// <summary>
+    /// Gửi sự kiện Boss bắt được người chơi cho BossEndController (nếu có).
+    /// </summary>
+    private void NotifyPlayerCaught(PlayerMovement player)
+    {
+        var endController = FindObjectOfType<BossEndController>();
+        if (endController != null)
+        {
+            endController.RegisterPlayerCaught(player);
+        }
     }
 
     /// <summary>
@@ -436,6 +528,10 @@ public class BossAgent : Agent
 
     private float GetPathCost(Vector3 targetPosition)
     {
+        if (navAgent == null || !navAgent.isActiveAndEnabled || !navAgent.isOnNavMesh)
+        {
+            return 1f;
+        }
         float straightDistance = Vector3.Distance(transform.position, targetPosition);
         if (straightDistance < 0.1f) return 1f;
 
@@ -574,14 +670,14 @@ public class BossAgent : Agent
             }
             else
             {
-                // Phase 2: đẩy boss sang trạng thái hung hãn
-                // continuous được map trong OnActionReceived:
-                // moveSpeed = 3f + continuous[0] * 2f  (2 -> 6)
-                // chaseDistance = 10f + continuous[1] * 10f (5 -> 20)
-                // attackRange = 2f + continuous[2] * 2f (1 -> 5)
-                // attackCooldown = 1f + continuous[3] * 3f (0.5 -> 4)
-                // visionRange = 10f + continuous[4] * 15f (5 -> 25)
-                // reactionTime = 0.3f + continuous[5] * 0.7f (0.2 -> 1)
+                //Phase 2: đẩy boss sang trạng thái hung hãn
+                //continuous được map trong OnActionReceived:
+                // moveSpeed = 3f + continuous[0] * 2f(2-> 6)
+                // chaseDistance = 10f + continuous[1] * 10f(5-> 20)
+                // attackRange = 2f + continuous[2] * 2f(1-> 5)
+                // attackCooldown = 1f + continuous[3] * 3f(0.5-> 4)
+                // visionRange = 10f + continuous[4] * 15f(5-> 25)
+                // reactionTime = 0.3f + continuous[5] * 0.7f(0.2-> 1)
 
                 continuous[0] = 1f;   // tốc độ cao
                 continuous[1] = 1f;   // chaseDistance xa
@@ -599,6 +695,79 @@ public class BossAgent : Agent
                 continuous[i] = 0f;
             }
         }
+    }
+
+    private void EnsureVisualRoot()
+    {
+        if (visualRoot == null)
+        {
+            var existing = transform.Find("VisualRoot");
+            if (existing != null)
+            {
+                visualRoot = existing;
+            }
+            else
+            {
+                var go = new GameObject("VisualRoot");
+                go.transform.SetParent(transform, false);
+                visualRoot = go.transform;
+            }
+        }
+
+        if (visualRoot != null)
+        {
+            var lp = visualRoot.localPosition;
+            lp.x = 0f;
+            lp.z = 0f;
+            lp.y = 0f;//useFixedWorldHeight ? 0f : spawnHeightOffset;
+            visualRoot.localPosition = lp;
+        }
+
+        if (visualRoot == null || visualSetupDone)
+            return;
+
+        // Ưu tiên nâng cả "cụm model" (Animator/SkinnedMeshRenderer root) để không phá hierarchy animation.
+        Transform modelRoot = null;
+
+        var childAnimator = GetComponentInChildren<Animator>(true);
+        if (childAnimator != null && childAnimator.transform != transform)
+        {
+            modelRoot = childAnimator.transform;
+        }
+        else
+        {
+            var smr = GetComponentInChildren<SkinnedMeshRenderer>(true);
+            if (smr != null && smr.transform != transform)
+            {
+                modelRoot = smr.transform;
+            }
+        }
+
+        if (modelRoot != null && visualRoot != null && !modelRoot.IsChildOf(visualRoot))
+        {
+            modelRoot.SetParent(visualRoot, true);
+            visualSetupDone = true;
+            return;
+        }
+
+        // Fallback: nếu mesh nằm ngay trên root (cùng GameObject với BossAgent)
+        var rootMeshFilter = GetComponent<MeshFilter>();
+        var rootMeshRenderer = GetComponent<MeshRenderer>();
+
+        if (rootMeshFilter != null && rootMeshRenderer != null && visualRoot != null)
+        {
+            var childMeshFilter = visualRoot.GetComponent<MeshFilter>();
+            var childMeshRenderer = visualRoot.GetComponent<MeshRenderer>();
+
+            if (childMeshFilter == null) childMeshFilter = visualRoot.gameObject.AddComponent<MeshFilter>();
+            if (childMeshRenderer == null) childMeshRenderer = visualRoot.gameObject.AddComponent<MeshRenderer>();
+
+            childMeshFilter.sharedMesh = rootMeshFilter.sharedMesh;
+            childMeshRenderer.sharedMaterials = rootMeshRenderer.sharedMaterials;
+            rootMeshRenderer.enabled = false;
+        }
+
+        visualSetupDone = true;
     }
 
 }
@@ -637,11 +806,20 @@ public static class TrainingXmlLogger
             // Chuyển sang JSON
             string json = JsonUtility.ToJson(log);
 
-            // Đường dẫn file log (một dòng JSON cho mỗi episode)
-            string path = Path.Combine(Application.persistentDataPath, "BossTrainingLog.jsonl");
+            // Đường dẫn thư mục log trong project: ../ToS3D-Training (cùng cấp với Assets)
+            string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+            string logFolder = Path.Combine(projectRoot, "ToS3D-Training");
 
             try
             {
+                // Đảm bảo thư mục tồn tại
+                if (!Directory.Exists(logFolder))
+                {
+                    Directory.CreateDirectory(logFolder);
+                }
+
+                // Đường dẫn file log (một dòng JSON cho mỗi episode)
+                string path = Path.Combine(logFolder, "BossTrainingLog.jsonl");
                 File.AppendAllText(path, json + Environment.NewLine);
             }
             catch (Exception e)
